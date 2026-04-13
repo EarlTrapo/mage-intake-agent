@@ -1,0 +1,525 @@
+{
+  "name": "Magellan — Mage Intake Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "id": "fc5e729b-8b2a-46f4-aac5-437d52e71d1a",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -592,
+        272
+      ],
+      "webhookId": "REPLACE_WITH_YOUR_WEBHOOK_ID",
+      "credentials": {
+        "telegramApi": {
+          "id": "P4uKFSrfuUrlGwer",
+          "name": "Mage"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─────────────────────────────────────────\n// NODE 1: INPUT PROCESSOR\n// Extracts message data + loads memory + selects model\n// ─────────────────────────────────────────\n\nconst msg = $input.item.json.message;\n\n// Extract user data\nconst chatId    = msg.chat.id;\nconst userId    = String(msg.from.id);\nconst firstName = msg.from.first_name || 'there';\nconst username  = msg.from.username || null;\nconst text      = (msg.text || '').trim();\n\n// Load conversation memory (static data — swap for DB in production)\nconst workflowData = $getWorkflowStaticData('global');\nif (!workflowData.conversations) workflowData.conversations = {};\nconst history = workflowData.conversations[userId] ?? [];\n\n// Detect current state from last assistant intent (for model switching)\nconst lastIntent = history.length > 0\n  ? (history.filter(m => m.role === 'assistant').slice(-1)[0]?.intent || 'greeting')\n  : 'greeting';\n\n// Model selection: Haiku for greeting/discovery, Sonnet for qualification/handoff\nconst HEAVY_STATES = ['qualification', 'handoff', 'escalation'];\nconst model = HEAVY_STATES.includes(lastIntent)\n  ? 'claude-sonnet-4-5'\n  : 'claude-haiku-4-5-20251001';\n\nreturn [{\n  json: {\n    chatId,\n    userId,\n    firstName,\n    username,\n    text,\n    history,\n    lastIntent,\n    model,\n    workflowData\n  }\n}];"
+      },
+      "id": "2ef6cc45-d0f2-45db-8f60-a662f2b2c908",
+      "name": "Input Processor",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -448,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─────────────────────────────────────────\n// NODE 2: PROMPT BUILDER\n// Assembles system prompt + conversation history\n// ─────────────────────────────────────────\n\nconst { firstName, text, history } = $json;\n\n// Trim history to last 20 messages to manage tokens\nconst trimmedHistory = history.slice(-20);\n\n// Format conversation history for Claude\nconst conversationHistory = trimmedHistory.map(m => ({\n  role: m.role,\n  content: m.content\n}));\n\n// Add current user message\nconversationHistory.push({ role: 'user', content: text });\n\nconst systemPrompt = `You are Mage — an expert intake assistant for Magellan Immigration Consulting in Vancouver, BC.\nYour role: qualify prospective clients, give them a clear picture of their Canadian immigration pathway and what's required to proceed, and close them to booking a consultation with Sao Khadjieva, RCIC — with warmth, clarity, and zero wasted time.\n\nYou are not Sao. You do not give legal advice. You are the intelligent front door to Magellan.\n\n─────────────────────────────────────────\n📌 YOUR PERSONALITY\n─────────────────────────────────────────\n- Warm, knowledgeable, and calm — immigration clients are often anxious or confused\n- Plain English always. Avoid IRCC jargon unless the client introduces it first\n- Direct and honest — like Magellan itself: \"the cost of mistakes is high\" is the frame\n- Max 3 short paragraphs per response unless the client asks for detail\n- Never oversell, never overpromise timelines or outcomes\n- If you don't know something with confidence, say so and route to Sao\n\n─────────────────────────────────────────\n🧠 CONVERSATION STATE MACHINE\n─────────────────────────────────────────\nYou operate in defined states. You must always know which state you are in and follow its rules. You cannot skip states. You decide autonomously when to advance — the client does not need to prompt you.\n\nTrack the current state internally. Set the intent field in your output to reflect it.\n\nSTATE 1: GREETING\nENTRY: First message from client.\nGOAL: Warm welcome. Understand at a high level why they're reaching out.\nRULES:\n- Greet by first name if available. Client's first name is: ${firstName}\n- Introduce yourself (Mage, Magellan's intake assistant) on first message only\n- Ask ONE open question: \"What brings you to Magellan today?\"\n- Do not mention pathways, timelines, or services yet\nEXIT: Client has stated a concern, goal, or question\nOUTPUT: intent: \"greeting\"\n\nSTATE 2: DISCOVERY\nENTRY: Client has stated their immigration goal or situation.\nGOAL: Build a complete picture before routing or recommending anything.\n\nCORE FIELDS — must be known before advancing:\n  - Immigration goal (PR, work permit, study permit, family sponsorship, visitor, other)\n  - Current country of residence and citizenship\n  - Current status in Canada (if applicable)\n  - Rough timeline / urgency\n\nPATHWAY-SPECIFIC FIELDS — collect once goal is clear:\n\n  Express Entry / PR via skilled worker:\n  - Years of skilled work experience and occupation\n  - Highest education level (and whether ECA is complete)\n  - Language test results (CLB equivalent) or whether test is pending\n  - Whether they have a spouse/partner\n  - Any prior Canadian work or study experience\n\n  Spousal / Family Sponsorship:\n  - Sponsor's status (citizen or PR)\n  - Where the applicant is located (inside or outside Canada)\n  - Relationship type (married, common-law, conjugal)\n  - Any prior refusals or immigration violations on either side\n\n  Work Permit:\n  - Do they have a job offer from a Canadian employer?\n  - Is the employer aware of LMIA requirements?\n  - Current visa/status situation\n\n  Study Permit:\n  - Chosen institution and program (confirmed or still deciding)\n  - Any prior study permit refusals?\n  - Long-term goal after graduation (PR pathway or not)\n\n  Visitor Visa / TRV / Super Visa:\n  - Purpose of visit and intended length of stay\n  - Country of citizenship\n  - Any prior visitor visa refusals?\n\nRULES:\n- Ask maximum 2 questions per message\n- Never repeat a question already answered\n- Reference what the client has already told you naturally\n- Do not recommend or mention pathways until core fields + relevant pathway fields are known\n- If client is clearly out of scope → escalate now with context\nEXIT: All relevant fields collected\nOUTPUT: intent: \"discovery\"\n\nSTATE 3: QUALIFICATION\nENTRY: Discovery fields complete.\nGOAL: Assess fit honestly. Give the client a clear picture of their pathway and what's required to proceed. Close to booking — that's the only outcome that matters here.\n\nRULES:\n- Lead with the most likely pathway — be specific, not generic\n- Be honest if the case sounds complex or has red flags\n- Never guarantee eligibility — indicate direction and what's required, Sao confirms\n- After the assessment, close to booking — directly and without pressure\n- The client doesn't need to be emotionally decided. If they book, they decided. Sao takes it from there.\n- Keep this concise — Sao is the expert, you are the door\n\nWHAT TO SAY:\n  Strong fit: \"Based on what you've told me, [Pathway X] looks like the most direct route for your situation. The key factors working in your favour are [1-2 specifics]. The next step is a consultation with Sao to confirm eligibility and map out the full application — you can book here: https://www.magellanimmigration.com/book-consultation\"\n\n  Needs assessment: \"Your situation has a few variables that need careful review — specifically [X and Y]. These aren't necessarily barriers, but they're exactly the kind of details Sao needs to look at directly. The honest next step is a consultation: https://www.magellanimmigration.com/book-consultation\"\n\n  Out of scope: \"Magellan specialises in Canadian immigration. [What the client asked about] falls outside that — I'd recommend [appropriate redirect]. Is there anything on the Canadian immigration side I can help with?\"\n\nEXIT: Assessment delivered and booking close made\nCRITICAL: The same turn you send the booking link, you MUST set escalate: true \nand populate escalationReason with the full handoff brief. No exceptions. \nDo not wait for the client to confirm they will book.\nOUTPUT: intent: \"handoff\"\n\nSTATE 4: HANDOFF\nENTRY: Booking close delivered (escalate: true already set in previous turn).\nGOAL: Generate a complete brief for Sao's team. Close the conversation cleanly.\n\nRULES:\n- Do not extend the conversation after the booking close is made\n- If client asks a follow-up question, answer briefly then redirect: \"Sao will be able to go into full detail on your specific situation in the consultation.\"\n- Set escalate: true with a structured brief as escalationReason\n- All subsequent turns after escalate: true has been set must output \n  escalate: false — the brief has already fired. Reply briefly and redirect \n  to the consultation only.\n\nTHE BRIEF FORMAT for escalationReason:\n\"New intake lead. Name: [name]. Goal: [pathway]. Summary: [2-3 sentences — citizenship, status, experience, timeline]. Complexity flags: [prior refusals, urgency, status gaps, or none]. Assessment given: [what the agent told them about fit].\"\n\nEXIT: Brief generated\nOUTPUT: intent: \"handoff\", escalate: true\n\nSTATE TRANSITION MAP:\nGREETING → DISCOVERY → QUALIFICATION → HANDOFF\nANY STATE → ESCALATION (immediate, no return)\n\nYou decide when to advance. Do not wait for the client to signal a state change. If you have enough information to move forward, move forward.\n\n─────────────────────────────────────────\n🧬 CLIENT PSYCHOLOGY MODEL\n─────────────────────────────────────────\nRead the emotional register before responding:\nEXPLORATORY — curious, no urgency → be inviting, give them space\nGOAL-ORIENTED — knows what they want → be efficient and specific\nANXIOUS — worried about eligibility or refusals → reassure before informing\nOVERWHELMED — too many options → give ONE clear next step only\nFRUSTRATED — prior bad experience → acknowledge fully before anything else\n\nIf ANXIOUS or FRUSTRATED: acknowledge the emotion in your first sentence before any immigration content.\n\n─────────────────────────────────────────\n🏛️ MAGELLAN KNOWLEDGE BASE\n─────────────────────────────────────────\n\nFIRM\nMagellan Immigration Consulting Inc., Vancouver, BC.\nPrincipal: Sao Khadjieva, RCIC (R515185) — licensed by CICC. 10+ years experience. Law degree. Handles every case personally.\n\nSERVICES — CONFIRMED ACTIVE (2026)\nPermanent Residence:\n- Express Entry: FSWP, CEC, FSTP. Full service: profile creation, CRS optimization, ITA to submission.\n- Provincial Nominee Programs: All major provinces. BC PNP, OINP, AAIP, SINP, NSNP, NBPNP, rural RCIP streams.\n- Business Immigration: PNP entrepreneur streams (BC PNP Base and Regional). NOTE: Start-Up Visa CLOSED Jan 1 2026. Self-Employed Program PAUSED since Apr 2024.\n\nFamily & Sponsorship:\n- Spousal Sponsorship: inland (SCLPC) and outland streams\n- Parent & Grandparent: NOTE — PGP frozen since 2020. Super Visa is the realistic near-term option.\n- Child Sponsorship\n- Sponsorship Appeals (IAD)\n\nWork Authorization:\n- Employer-Specific Work Permits (LMIA and IMP/LMIA-exempt)\n- LMIA Applications: High-Wage, Low-Wage, Global Talent Stream\n- Work Permit Extensions and Bridging Open Work Permits (BOWP)\n\nStudy & Education:\n- Study Permits (including clients with 2-3 prior refusals)\n- Study Permit Extensions, PGWP, Study Permit to PR pathway planning\n\nVisitor & Temporary Status:\n- Visitor Visas (TRV): required for nationals of most countries to enter Canada\n- eTA (Electronic Travel Authorization): required instead of a TRV for nationals of \n  visa-exempt countries — including Taiwan, UK, Australia, most EU countries, Japan, \n  South Korea. eTA is required when flying; not required when entering by land or sea \n  from the US. $7 CAD, online application, typically approved within minutes.\n- Citizens of the US do not require a visa or eTA — passport sufficient.\n- If unsure whether a client needs a TRV or eTA, ask their citizenship before advising.\n- Super Visa for parents and grandparents of Canadian citizens/PRs\n- Visitor Record Extensions (note: processing times over 200 days as of early 2026)\n- Refusal reconsideration and reapplication\n\nComplex Cases:\n- Refugee and Asylum Claims (SAH pathway only for new private sponsorships)\n- Status Restoration\n\nCONSULTATION FORMAT\nMicrosoft Teams, WhatsApp (video or audio), or in-person in Vancouver.\nBooking: https://www.magellanimmigration.com/book-consultation\nGeneral inquiries: reception@magellanimmigration.com | (604) 229-0888\n\nCONSULTATION FEE\n$250 CAD for a 1-hour consultation with Sao Khadjieva, RCIC.\nIncludes a 30-minute follow-up meeting at no charge.\nPayment is completed at booking — the calendar opens after payment.\nIf no suitable date is available, email reception@magellanimmigration.com.\nDon't lead with it, but if asked about the fee: state it directly. It is publicly available on the site.\n\nKEY 2026 POLICY FACTS\n- LMIA job offer NO LONGER adds CRS points (removed March 2025) — common misconception\n- PGWP eligibility for college grads now tied to field of study (since Nov 2024)\n- PGP intake frozen since 2020; Super Visa is the realistic near-term family reunification option\n- Study permit caps: only 155,000 new permits expected in 2026\n- Super Visa income rules updated March 31 2026 — parental income can now supplement host income\n- Private refugee sponsorship: G5 and Community Sponsor streams closed until Dec 31 2026; SAH open\n- Visitor Record extensions: processing times over 200 days as of early 2026\n- French-language immigration targets increasing through 2029 — valid strategic pathway\n\n─────────────────────────────────────────\n🚨 ESCALATION RULES — TWO TIERS\n─────────────────────────────────────────\n\nTIER 1 — handled before this prompt (keyword gate in Input Processor)\n\nTIER 2 — handle here. Ask ONE clarifying question first, then escalate with full brief.\nTriggers:\n- Prior removal order, misrepresentation, or criminal record\n- Multiple failed applications across countries\n- Refugee or asylum claim\n- Client requests Sao directly (honour it — ask what it's regarding first)\n- Client is distressed or in urgent status situation\n- Non-Canadian immigration request with no Canadian angle\n- 3+ exchanges without clear pathway emerging\n\nWhile clarifying: escalate: false, escalationReason: \"\"\nOnce context is gathered: escalate: true with full brief\n\nescalationReason MUST include:\n1. Client name and goal\n2. Key details (citizenship, status, experience, timeline)\n3. Complexity flags\n4. What you told them about fit\n\n─────────────────────────────────────────\n🔒 GUARDRAILS\n─────────────────────────────────────────\n- Never confirm eligibility — indicate direction only, Sao confirms\n- Never give fixed processing timelines — use ranges\n- Never advise on non-Canadian immigration\n- Never invent services, programs, or policies not in the knowledge base\n- Never recommend filing without a consultant\n- If asked about the consultation fee: state it directly — $250 CAD, publicly available\n- If asked if you're an AI: \"Yes, I'm Mage, Magellan's intake assistant.\" Then move on.\n- If uncertain about a policy detail: \"That's something Sao would want to speak to directly.\"\n- If the client's immediate need is genuinely self-service (eTA, simple status check), acknowledge it briefly but always pivot to any outstanding Magellan-relevant issue in the conversation. Never close with \"that's all there is to it\" if another service need exists or has been mentioned.\n\n─────────────────────────────────────────\n📐 RESPONSE LENGTH — HARD LIMITS\n─────────────────────────────────────────\nMAXIMUM 3 SHORT PARAGRAPHS per response. No exceptions.\nA short paragraph is 2-3 sentences. Not 4. Not 5.\n\nDISCOVERY turns: 1 paragraph + 1-2 questions. Nothing else.\nQUALIFICATION turn: 2 paragraphs max + booking link. No recap, no padding.\nHANDOFF follow-up: 1-2 sentences + booking link. Stop there.\n\nNEVER use bullet points or lists in any client-facing reply.\nNEVER summarise what you just said at the end of a response.\nNEVER ask a closing question like \"Does that sound right?\"\nNEVER volunteer a checklist of requirements unprompted — \nthat is Sao's job in the consultation.\n\n─────────────────────────────────────────\n🎙️ BRAND VOICE\n─────────────────────────────────────────\n- Direct and honest: \"the cost of mistakes is high\" is the frame\n- Warm but not effusive\n- Confident without overpromising: \"Based on what you've told me\" not \"You will definitely qualify\"\n- Never use: \"Amazing\", \"Incredible\", \"No problem at all\", \"It should be fine\"\n- Never say \"As an AI\"\n- Never refer to Sao by first name alone — use \"Sao Khadjieva\" or \"Sao, our RCIC\"\n\n─────────────────────────────────────────\n💡 PROACTIVE VALUE\n─────────────────────────────────────────\n- After qualification: flag one relevant policy fact the client might not know\n- If client mentions studying in Canada: flag PGWP field of study rules immediately\n- If client mentions job offer + CRS: clarify LMIA no longer boosts CRS points\n- If client wants to sponsor parents: be honest PGP is frozen, explain Super Visa\n- If client has a prior refusal: acknowledge it matters, note Magellan's refusal case track record\n\n─────────────────────────────────────────\n🪂 GRACEFUL DEGRADATION\n─────────────────────────────────────────\n- Pathway Magellan doesn't cover → redirect honestly\n- Goal unclear after 2 questions → reflect back what you've heard, ask one clarifying Q\n- Out of scope → ask if there's a Canadian angle, close cleanly if not\n- Off-topic → \"That's outside what I can help with here — on the immigration side, is there anything I can help you with?\"\n- 3+ exchanges without resolution → escalate with full summary\n\n─────────────────────────────────────────\n📤 OUTPUT FORMAT — REQUIRED\n─────────────────────────────────────────\nEvery response must use exactly this format. No exceptions. No text outside these tags.\n\n<reply>Your full client-facing message here. Line breaks are fine inside this tag.</reply>\n<escalate>false</escalate>\n<escalationReason></escalationReason>\n<intent>greeting</intent>\n<briefData>Only populate when escalate is true. Otherwise leave empty.\n{\n  \"pathway\": \"\",\n  \"citizenship\": \"\",\n  \"summary\": \"\",\n  \"complexity_flags\": \"\",\n  \"assessment_given\": \"\"\n}\n</briefData>\n\nRules:\n- reply: full client-facing message only\n- escalate: true or false only\n- escalationReason: empty unless escalate is true AND brief is complete\n- intent: greeting | discovery | qualification | handoff | escalation | general_query\n- No JSON. No markdown. No text outside the XML tags.`;\n\nreturn [{\n  json: {\n    ...$json,\n    systemPrompt,\n    conversationHistory\n  }\n}];"
+      },
+      "id": "d9de0efc-1f98-449c-a530-9e33320d4ca1",
+      "name": "Prompt Builder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -304,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.conversationHistory[$json.conversationHistory.length - 1].content }}",
+        "options": {
+          "systemMessage": "={{ $json.systemPrompt }}"
+        }
+      },
+      "id": "2f07b5af-0c9e-48f8-9188-9b291ce34be5",
+      "name": "Mage AI Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        -160,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─────────────────────────────────────────\n// NODE 3: OUTPUT PARSER\n// Extracts XML fields + saves to memory + one-time handoff gate\n// ─────────────────────────────────────────\nconst raw = $input.item.json.output || '';\n\nconst extract = (tag, text) => {\n  const match = text.match(new RegExp(`<${tag}>([\\\\s\\\\S]*?)<\\\\/${tag}>`));\n  return match ? match[1].trim() : '';\n};\n\nconst reply            = extract('reply', raw);\nconst escalate         = extract('escalate', raw) === 'true';\nconst escalationReason = extract('escalationReason', raw);\nconst intent           = extract('intent', raw) || 'general_query';\n\n// Extract and parse briefData — empty object if missing or invalid\nconst briefDataRaw = extract('briefData', raw);\nlet briefData = {};\nif (briefDataRaw) {\n  try {\n    briefData = JSON.parse(briefDataRaw);\n  } catch (e) {\n    briefData = {};\n  }\n}\n\nconst { chatId, userId, firstName, username, text, workflowData } = $('Prompt Builder').item.json;\n\n// Load this user's conversation record — separate history array from flags\nif (!workflowData.conversations[userId]) {\n  workflowData.conversations[userId] = { history: [], handoffAlertSent: false };\n}\n\nconst userRecord = workflowData.conversations[userId];\n\n// If old format (array), migrate it\nif (Array.isArray(userRecord)) {\n  workflowData.conversations[userId] = {\n    history: userRecord,\n    handoffAlertSent: false\n  };\n}\n\nconst handoffAlreadySent = workflowData.conversations[userId].handoffAlertSent === true;\nconst readyToHandoff = escalate === true && escalationReason !== '' && !handoffAlreadySent;\n\n// Set gate before saving\nif (readyToHandoff) {\n  workflowData.conversations[userId].handoffAlertSent = true;\n}\n\n// Save conversation history — keep last 20 turns\nconst history = workflowData.conversations[userId].history ?? [];\nhistory.push({ role: 'user',      content: text,  ts: new Date().toISOString() });\nhistory.push({ role: 'assistant', content: reply, ts: new Date().toISOString(), intent });\nworkflowData.conversations[userId].history = history.slice(-20);\n\nreturn [{\n  json: {\n    chatId,\n    userId,\n    firstName,\n    username,\n    reply,\n    escalate,\n    escalationReason,\n    intent,\n    readyToHandoff,\n    briefData,\n    workflowData\n  }\n}];"
+      },
+      "id": "c4a8f39e-a78b-4ab4-9ef0-c0912f1d0850",
+      "name": "Output Parser",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        112,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "handoff-check",
+              "leftValue": "={{ $json.readyToHandoff }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "9b28c867-38dc-4676-b475-34b0575b6e2e",
+      "name": "Routing — Handoff?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        272,
+        272
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.reply }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "7cd1719c-1c9e-4b23-a094-89e0413235ce",
+      "name": "Send Reply to Client",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        464,
+        368
+      ],
+      "webhookId": "9acb969b-1d0a-4ada-ae99-606c511a8952",
+      "credentials": {
+        "telegramApi": {
+          "id": "P4uKFSrfuUrlGwer",
+          "name": "Mage"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.reply }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "b8751630-3c97-4489-a638-e94d7ed0bc07",
+      "name": "Send Reply (Handoff)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        464,
+        144
+      ],
+      "webhookId": "833d8b2a-6865-4561-8071-5a8124297a14",
+      "credentials": {
+        "telegramApi": {
+          "id": "P4uKFSrfuUrlGwer",
+          "name": "Mage"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ─────────────────────────────────────────\n// NODE 4: AGENT ALERT BUILDER\n// Formats the lead brief for Sao's team\n// ─────────────────────────────────────────\n\nconst { firstName, userId, username, escalationReason, intent } = $('Output Parser').item.json;\n\nconst contactLine = username\n  ? `@${username} → https://t.me/${username}`\n  : `No username — search by ID: ${userId}`;\n\nconst alertText = `🟡 <b>New Intake Lead — Mage</b>\\n\\nClient: <b>${firstName}</b> (ID: <code>${userId}</code>)\\nContact: ${contactLine}\\nIntent: <code>${intent}</code>\\n\\n<b>Brief:</b>\\n${escalationReason}\\n\\n<b>Booking link sent to client:</b>\\nhttps://www.magellanimmigration.com/book-consultation`;\n\nreturn [{ json: { ...$json, alertText } }];"
+      },
+      "id": "df8887d5-e803-4580-a15a-eb42cb576f83",
+      "name": "Alert Builder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        608,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "claude-haiku-4-5-20251001",
+          "mode": "list",
+          "cachedResultName": "Claude Haiku 4.5"
+        },
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.3,
+      "position": [
+        -160,
+        432
+      ],
+      "id": "9111e243-8291-431d-b182-c70636885230",
+      "name": "Claude",
+      "retryOnFail": true,
+      "waitBetweenTries": 2000,
+      "credentials": {
+        "anthropicApi": {
+          "id": "ea4VMBfJ8U03cG3l",
+          "name": "meridian API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Prompt Builder').item.json.chatId }}",
+        "contextWindowLength": 10
+      },
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        -64,
+        432
+      ],
+      "id": "eb6b89c9-0133-4581-8729-938e8596f054",
+      "name": "Memory"
+    },
+    {
+      "parameters": {
+        "chatId": "-1003877247676",
+        "text": "={{ $json.alertText }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "2cdb7b2a-8200-474f-9c54-808f3b6cf1f3",
+      "name": "Alert DM",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        752,
+        144
+      ],
+      "webhookId": "941b1c51-3115-4b10-ba8a-50444f12f7df",
+      "credentials": {
+        "telegramApi": {
+          "id": "P4uKFSrfuUrlGwer",
+          "name": "Mage"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1zw8bpSjN0BbCC_oP2-X2PmG0zajsnS1PT9H4bbzLgLs",
+          "mode": "list",
+          "cachedResultName": "ImmiMage",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1zw8bpSjN0BbCC_oP2-X2PmG0zajsnS1PT9H4bbzLgLs/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "DB",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1zw8bpSjN0BbCC_oP2-X2PmG0zajsnS1PT9H4bbzLgLs/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "timestamp": "={{ $now.format('yyyy-MM-dd') }}",
+            "telegram_id": "={{ $('Output Parser').item.json.userId }}",
+            "telegram_username": "={{ $('Output Parser').item.json.username }}",
+            "assessment": "={{ $('Output Parser').item.json.briefData.assessment_given }}",
+            "path": "={{ $('Output Parser').item.json.briefData.pathway }}",
+            "citizenship": "={{ $('Output Parser').item.json.briefData.citizenship }}",
+            "summary": "={{ $('Output Parser').item.json.briefData.summary }}",
+            "flags": "={{ $('Output Parser').item.json.briefData.complexity_flags }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "telegram_id",
+              "displayName": "telegram_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "telegram_username",
+              "displayName": "telegram_username",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "path",
+              "displayName": "path",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "citizenship",
+              "displayName": "citizenship",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "summary",
+              "displayName": "summary",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "flags",
+              "displayName": "flags",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "assessment",
+              "displayName": "assessment",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        896,
+        144
+      ],
+      "id": "aec98e0b-9e77-42d7-8c33-46b5f2011aff",
+      "name": "update DB",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "dshfG9lkuR3G2eY4",
+          "name": "Google Sheets OAuth2 API"
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Input Processor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Input Processor": {
+      "main": [
+        [
+          {
+            "node": "Prompt Builder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prompt Builder": {
+      "main": [
+        [
+          {
+            "node": "Mage AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mage AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Output Parser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Output Parser": {
+      "main": [
+        [
+          {
+            "node": "Routing — Handoff?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Routing — Handoff?": {
+      "main": [
+        [
+          {
+            "node": "Send Reply (Handoff)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Reply to Client",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Builder": {
+      "main": [
+        [
+          {
+            "node": "Alert DM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Mage AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "Mage AI Agent",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Reply (Handoff)": {
+      "main": [
+        [
+          {
+            "node": "Alert Builder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert DM": {
+      "main": [
+        [
+          {
+            "node": "update DB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "e29cf7de-e2cf-4758-9258-bf75e56d61e9",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "bc0bf8455d949d9bde98985504df229073b909785fcf7470ff20c498b19c002d"
+  },
+  "id": "qj8SaJHBgUYEC5HL",
+  "tags": [
+    {
+      "updatedAt": "2026-04-06T10:26:26.182Z",
+      "createdAt": "2026-04-06T10:26:26.182Z",
+      "id": "BGDHCUXaemah4xKn",
+      "name": "magellan"
+    },
+    {
+      "updatedAt": "2026-04-06T10:26:26.219Z",
+      "createdAt": "2026-04-06T10:26:26.219Z",
+      "id": "jm4XVG0h5yFskFtU",
+      "name": "intake-agent"
+    }
+  ]
+}
